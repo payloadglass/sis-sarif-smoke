@@ -1,0 +1,121 @@
+name: sarif-smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sis_version:
+        description: "sis release tag on the mirror to test (blank = latest non-draft release)"
+        required: false
+        default: ""
+
+# upload-sarif needs security-events: write. NOTE: pull_request runs from a FORK do not get this
+# permission, so the round-trip is only meaningful on push to main / workflow_dispatch / same-repo PRs.
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+concurrency:
+  group: sarif-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: ${{ matrix.fixture.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture:
+          - { name: pdf-openaction, path: fixtures/openaction.pdf,     deep: "false" }
+          - { name: docx-external,  path: fixtures/external_link.docx, deep: "true"  }
+          - { name: binary-pe,      path: fixtures/sample.bin,         deep: "false" }
+          - { name: html-script,    path: fixtures/page.html,          deep: "true"  }
+          - { name: js-obfuscated,  path: fixtures/script.js,          deep: "true"  }
+          - { name: eicar-text,     path: fixtures/eicar.txt,          deep: "false" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install sis from the public mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIRROR: payloadglass/sis-release
+          TARGET: x86_64-unknown-linux-gnu
+          SIS_VERSION: ${{ inputs.sis_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIS_VERSION}" ]; then
+            REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${MIRROR}/releases/tags/${SIS_VERSION}")
+          else
+            REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${MIRROR}/releases?per_page=20" \
+              | jq -c '[.[] | select(.draft==false)][0]')
+          fi
+          URL=$(printf '%s' "$REL" | jq -r --arg t "$TARGET" \
+            '.assets[] | select(.name | endswith($t + ".tar.gz")) | .browser_download_url' | head -n1)
+          test -n "$URL" && test "$URL" != "null"
+          echo "Downloading $URL"
+          curl -fsSL -o sis.tar.gz "$URL"
+          tar xzf sis.tar.gz
+          sudo install -m 0755 sis /usr/local/bin/sis
+          sis --version
+
+      - name: Scan fixture -> SARIF
+        run: |
+          set -euo pipefail
+          DEEP=""
+          [ "${{ matrix.fixture.deep }}" = "true" ] && DEEP="--deep"
+          # No --fail-on: findings must NOT fail the job (we want the SARIF, not a gate here).
+          sis scan "${{ matrix.fixture.path }}" $DEEP --sarif-out result.sarif
+          test -s result.sarif
+          echo "results: $(jq '.runs[0].results | length' result.sarif)"
+
+      - name: Preflight — item-3 GitHub-readiness present locally
+        run: |
+          set -euo pipefail
+          jq -e '.runs[0].automationDetails.id == "sis/scan"' result.sarif >/dev/null
+          # every result has a non-empty stable fingerprint
+          jq -e '[.runs[0].results[] | select((.partialFingerprints.sisStableId // "") == "")] | length == 0' result.sarif >/dev/null
+          # every result has a security-severity in GitHub's 0.0–10.0 band
+          jq -e '[.runs[0].results[] | select((.properties["security-severity"] // "") | test("^([0-9]|10)(\\.[0-9]+)?$") | not)] | length == 0' result.sarif >/dev/null
+          # every result has at least one location (region OR logicalLocation — the item-3 guarantee)
+          jq -e '[.runs[0].results[] | select((.locations | length) == 0)] | length == 0' result.sarif >/dev/null
+          echo "preflight ok"
+
+      - name: Upload SARIF to GitHub code scanning
+        id: upload
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: result.sarif
+          # distinct category per fixture so the six analyses don't overwrite each other
+          category: sis-${{ matrix.fixture.name }}
+
+      - name: Verify GitHub accepted & parsed the SARIF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SID='${{ steps.upload.outputs.sarif-id }}'
+          test -n "$SID"
+          for i in $(seq 1 30); do
+            RESP=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/code-scanning/sarifs/$SID")
+            STATUS=$(printf '%s' "$RESP" | jq -r '.processing_status')
+            echo "attempt $i: processing_status=$STATUS"
+            case "$STATUS" in
+              complete)
+                if printf '%s' "$RESP" | jq -e '(.errors // []) | length == 0' >/dev/null; then
+                  echo "GitHub parsed the SARIF with no errors."; exit 0
+                else
+                  echo "GitHub reported SARIF errors:"; printf '%s' "$RESP" | jq '.errors'; exit 1
+                fi ;;
+              failed)
+                echo "GitHub failed to process the SARIF:"; printf '%s' "$RESP" | jq '.'; exit 1 ;;
+              *) sleep 10 ;;
+            esac
+          done
+          echo "Timed out waiting for GitHub to finish processing."; exit 1

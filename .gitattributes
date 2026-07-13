@@ -1,0 +1,5 @@
+fixtures/** linguist-vendored
+fixtures/** linguist-generated
+fixtures/*.bin binary
+fixtures/*.pdf binary
+fixtures/*.docx binary

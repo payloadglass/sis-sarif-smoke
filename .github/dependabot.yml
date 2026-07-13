@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Keep the workflow's actions patched.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "ci"]
+# No other ecosystems are registered on purpose: there are no package manifests to scan, which
+# excludes fixtures/ (and the whole repo) from Dependabot version + security update noise.
+# The fixtures are intentionally suspicious-looking test data, not dependencies.

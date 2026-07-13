@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>SIS smoke</title></head><body>
+<p>Benign SIS SARIF smoke fixture.</p>
+<script>
+// benign but structurally interesting: a base64 string that is NEVER evaluated
+var s = "YWxlcnQoJ1NJUyBzbW9rZSB0ZXN0Jyk=";
+try { window.setTimeout(function(){ /* eval(atob(s)) intentionally NOT executed */ }, 0); } catch(e){}
+document.write("<b>hello</b>");
+</script>
+</body></html>
