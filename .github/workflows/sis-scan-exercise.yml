@@ -1,0 +1,73 @@
+name: sis-scan-exercise
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sis_version:
+        description: "sis release tag on the mirror to exercise (must be >= v0.6.5)"
+        required: false
+        default: "v0.6.6"
+
+permissions:
+  contents: read
+  security-events: write     # the action's internal upload-sarif needs this
+
+concurrency:
+  group: sis-scan-exercise-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  exercise:
+    name: run sis-scan (single-pass, fail-then-upload)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the vendored sis-scan action
+        id: sis
+        continue-on-error: true    # a tripped gate exits 1; we ASSERT on that, it must not fail the job here
+        uses: ./.github/actions/sis-scan
+        with:
+          path: fixtures/openaction.pdf
+          version: ${{ inputs.sis_version || 'v0.6.6' }}
+          fail-on: suspicious       # openaction.pdf is Suspicious -> the gate should trip (exit 1)
+          sarif-category: sis-scan-exercise
+          checksum-policy: warn     # FIRST run: warn. Flip to 'enforce' once the "Download and verify sis"
+                                    # step log confirms SHA256SUMS is present on the mirror release (§5).
+
+      - name: Assert action outputs (single-pass fail-then-upload contract)
+        env:
+          OUTCOME: ${{ steps.sis.outcome }}
+          EXIT: ${{ steps.sis.outputs.exit-code }}
+          VERDICT: ${{ steps.sis.outputs.verdict }}
+          FINDINGS: ${{ steps.sis.outputs.findings-count }}
+          SHA: ${{ steps.sis.outputs.asset-sha256 }}
+          SISVER: ${{ steps.sis.outputs.sis-version }}
+        run: |
+          set -euo pipefail
+          echo "outcome=$OUTCOME exit-code=$EXIT verdict=$VERDICT findings=$FINDINGS version=$SISVER sha=$SHA"
+          [ -n "$SHA" ]                 || { echo "::error::no asset-sha256 — download/verify failed"; exit 1; }
+          [ "$EXIT" = "1" ]             || { echo "::error::expected gate exit 1, got '$EXIT'"; exit 1; }
+          [ "$VERDICT" = "suspicious" ] || { echo "::error::expected verdict=suspicious, got '$VERDICT'"; exit 1; }
+          [ "${FINDINGS:-0}" -gt 0 ]    || { echo "::error::expected >0 findings, got '$FINDINGS'"; exit 1; }
+          echo "sis-scan outputs OK — one scan did download+verify+SARIF+JSON+gate"
+
+  verify-artifact:
+    name: confirm JSON evidence artifact
+    needs: exercise
+    runs-on: ubuntu-latest
+    steps:
+      # A cross-job download proves the action actually uploaded the authoritative JSON report.
+      - uses: actions/download-artifact@v4
+        with:
+          name: sis-report
+          path: report
+      - name: Validate it
+        run: |
+          set -euo pipefail
+          f="$(find report -name '*.json' | head -n1)"
+          [ -n "$f" ] || { echo "::error::sis-report artifact contained no JSON"; exit 1; }
+          jq -e '.verdict.label' "$f" >/dev/null || { echo "::error::report missing verdict.label"; exit 1; }
+          echo "JSON evidence artifact OK: verdict=$(jq -r '.verdict.label' "$f")"

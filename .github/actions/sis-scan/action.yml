@@ -1,0 +1,266 @@
+name: "SIS scan"
+description: >-
+  Download a pinned, checksum-verified SIS release binary, scan a single file, publish SARIF to GitHub
+  code scanning and the authoritative JSON report as an artifact, and gate the job on the verdict.
+author: "payloadglass"
+branding:
+  icon: "shield"
+  color: "purple"
+
+# --- Item 5/6 (design/20260713-github-action-viability.md §4.5–§4.7): Linux x86_64, single-file. ---
+# One scan emits SARIF + JSON + the verdict gate via `--emit KIND=PATH` (sis-vt1dd.5; requires
+# sis >= v0.6.5). One remaining constraint: batch/directory scans reject `--fail-on` and SARIF, so
+# `path` must point at a single file (repo-wide scanning is a roadmap follow-up, item 6b).
+
+inputs:
+  path:
+    description: "Single file to scan. Directory/batch scanning is not yet supported for SARIF + gate."
+    required: true
+  version:
+    description: "SIS release tag on the mirror (deterministic, e.g. v0.6.6). Do NOT use 'latest'. Needs >= v0.6.5 for the single-pass `--emit` grammar."
+    required: true
+  mirror-repo:
+    description: "Public release mirror to download the binary + SHA256SUMS from."
+    required: false
+    default: "payloadglass/sis-release"
+  profile:
+    description: "Policy profile: strict-gateway | analyst-deep | low-noise-triage | ai-ingestion. Empty = default."
+    required: false
+    default: ""
+  deep:
+    description: "Enable deep analysis (--deep)."
+    required: false
+    default: "false"
+  fail-on:
+    description: "Verdict gate: none | suspicious | anomalous | malicious. A tripped gate exits 1."
+    required: false
+    default: "none"
+  fail-on-axis:
+    description: "AI-ingestion axis gate: none | ingest-unsafe. Orthogonal to fail-on."
+    required: false
+    default: "none"
+  upload-sarif:
+    description: "Upload SARIF to GitHub code scanning (needs security-events: write; degrades gracefully)."
+    required: false
+    default: "true"
+  upload-json:
+    description: "Upload the authoritative SIS JSON report as a build artifact."
+    required: false
+    default: "true"
+  sarif-category:
+    description: "Category for the code-scanning upload (maps to SARIF automationDetails)."
+    required: false
+    default: "sis-scan"
+  checksum-policy:
+    description: "enforce | warn. 'enforce' aborts (exit 4) on a checksum/attestation failure."
+    required: false
+    default: "enforce"
+  verify-attestation:
+    description: "Also verify Sigstore build provenance via `gh attestation verify` (needs gh + network)."
+    required: false
+    default: "false"
+  github-token:
+    description: "Token for upload-sarif and attestation verification. Defaults to the job token."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: "clean | suspicious | anomalous | malicious | unknown (parsed from the JSON report)."
+    value: ${{ steps.scan.outputs.verdict }}
+  exit-code:
+    description: "SIS exit code: 0 clean, 1 gate tripped, 2 usage error, 3 scanner failure, 4 action setup."
+    value: ${{ steps.scan.outputs.exit_code }}
+  findings-count:
+    description: "Number of findings in the report."
+    value: ${{ steps.scan.outputs.findings_count }}
+  sarif-path:
+    description: "Path to the emitted SARIF (empty if upload-sarif=false or SARIF was not produced)."
+    value: ${{ steps.scan.outputs.sarif_path }}
+  json-path:
+    description: "Path to the emitted JSON report."
+    value: ${{ steps.scan.outputs.json_path }}
+  sis-version:
+    description: "The resolved SIS release tag."
+    value: ${{ inputs.version }}
+  asset-sha256:
+    description: "SHA-256 of the downloaded release archive (the exact pinned artifact digest)."
+    value: ${{ steps.install.outputs.asset_sha256 }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve runner platform
+      id: platform
+      shell: bash
+      run: |
+        set -euo pipefail
+        os="$(uname -s)"; arch="$(uname -m)"
+        case "${os}/${arch}" in
+          Linux/x86_64) echo "target=x86_64-unknown-linux-gnu" >> "$GITHUB_OUTPUT" ;;
+          *)
+            echo "::error::Unsupported runner ${os}/${arch}. sis-scan is Linux x86_64 only (Stage 1);"\
+                 "Windows/macOS is Stage 2 (roadmap item 7)."
+            exit 4 ;;
+        esac
+
+    - name: Download and verify sis
+      id: install
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        MIRROR: ${{ inputs.mirror-repo }}
+        VERSION: ${{ inputs.version }}
+        TARGET: ${{ steps.platform.outputs.target }}
+        CHECKSUM_POLICY: ${{ inputs.checksum-policy }}
+        VERIFY_ATTEST: ${{ inputs.verify-attestation }}
+      run: |
+        set -euo pipefail
+        asset="sis-${VERSION}-${TARGET}.tar.gz"
+        base="https://github.com/${MIRROR}/releases/download/${VERSION}"
+        echo "Fetching ${asset} from ${MIRROR}@${VERSION}"
+        if ! curl -fsSL -o "${RUNNER_TEMP}/${asset}" "${base}/${asset}"; then
+          echo "::error::Failed to download ${asset} from ${MIRROR}@${VERSION} (does the release/asset exist?)."
+          exit 4
+        fi
+
+        # Supply-chain gate 1: SHA256SUMS (published by release-cli.yml alongside the archives).
+        if curl -fsSL -o "${RUNNER_TEMP}/SHA256SUMS" "${base}/SHA256SUMS"; then
+          line="$(grep "  ${asset}\$" "${RUNNER_TEMP}/SHA256SUMS" || true)"
+          if [ -n "${line}" ] && (cd "${RUNNER_TEMP}" && printf '%s\n' "${line}" | sha256sum -c -); then
+            echo "checksum verified against SHA256SUMS"
+          else
+            msg="checksum verification FAILED for ${asset}"
+            if [ "${CHECKSUM_POLICY}" = "enforce" ]; then echo "::error::${msg}"; exit 4; else echo "::warning::${msg} (checksum-policy=warn)"; fi
+          fi
+        else
+          msg="SHA256SUMS not found on ${MIRROR}@${VERSION}"
+          if [ "${CHECKSUM_POLICY}" = "enforce" ]; then echo "::error::${msg}"; exit 4; else echo "::warning::${msg}"; fi
+        fi
+
+        asset_sha256="$(sha256sum "${RUNNER_TEMP}/${asset}" | cut -d' ' -f1)"
+        echo "asset_sha256=${asset_sha256}" >> "$GITHUB_OUTPUT"
+        echo "Pinned asset digest: ${asset_sha256}"
+
+        # Supply-chain gate 2 (optional): Sigstore build-provenance attestation.
+        if [ "${VERIFY_ATTEST}" = "true" ]; then
+          if ! gh attestation verify "${RUNNER_TEMP}/${asset}" --repo "${MIRROR}"; then
+            echo "::error::attestation verification failed for ${asset}"
+            [ "${CHECKSUM_POLICY}" = "enforce" ] && exit 4 || echo "::warning::continuing (checksum-policy=warn)"
+          fi
+        fi
+
+        tar -C "${RUNNER_TEMP}" -xzf "${RUNNER_TEMP}/${asset}"
+        install -m 0755 "${RUNNER_TEMP}/sis" "${RUNNER_TEMP}/sis-bin"
+        echo "SIS_BIN=${RUNNER_TEMP}/sis-bin" >> "$GITHUB_ENV"
+        "${RUNNER_TEMP}/sis-bin" --version
+
+    - name: Validate scan target
+      shell: bash
+      env:
+        SIS_TARGET: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        if [ ! -e "${SIS_TARGET}" ]; then
+          echo "::error::path '${SIS_TARGET}' does not exist."; exit 4
+        fi
+        if [ -d "${SIS_TARGET}" ]; then
+          echo "::error::path '${SIS_TARGET}' is a directory. sis-scan supports a single file only:"\
+               "batch scans reject --fail-on and --sarif (roadmap follow-up)."
+          exit 4
+        fi
+
+    - name: Scan — single pass (SARIF + JSON + gate)
+      id: scan
+      shell: bash
+      env:
+        SIS_TARGET: ${{ inputs.path }}
+        PROFILE: ${{ inputs.profile }}
+        DEEP: ${{ inputs.deep }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        FAIL_ON_AXIS: ${{ inputs.fail-on-axis }}
+        WANT_SARIF: ${{ inputs.upload-sarif }}
+      run: |
+        set -uo pipefail
+        json="${RUNNER_TEMP}/sis.json"
+        sarif="${RUNNER_TEMP}/sis.sarif"
+        # ONE scan emits both side artefacts AND evaluates the gate. `--emit KIND=PATH` writes files
+        # alongside stdout and coexists with `--fail-on` (sis-vt1dd.5). Requires sis >= v0.6.5; the
+        # older `--json-out`/`--sarif-out` still work as hidden aliases if an older binary is pinned.
+        args=(scan "${SIS_TARGET}" --emit "json=${json}")
+        [ "${WANT_SARIF}" = "true" ] && args+=(--emit "sarif=${sarif}")
+        [ -n "${PROFILE}" ] && args+=(--profile "${PROFILE}")
+        [ "${DEEP}" = "true" ] && args+=(--deep)
+        [ "${FAIL_ON}" != "none" ] && args+=(--fail-on "${FAIL_ON}")
+        [ "${FAIL_ON_AXIS}" != "none" ] && args+=(--fail-on-axis "${FAIL_ON_AXIS}")
+        # Fail-then-emit: capture the gate exit WITHOUT aborting the composite (§2.2). The artefacts are
+        # already written by the time sis exits, so a tripped gate never suppresses the uploads below.
+        set +e
+        "${SIS_BIN}" "${args[@]}" >/dev/null
+        status=$?
+        set -e
+        echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+        echo "json_path=${json}" >> "$GITHUB_OUTPUT"
+        if [ "${WANT_SARIF}" = "true" ] && [ -s "${sarif}" ]; then
+          echo "sarif_path=${sarif}" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif_path=" >> "$GITHUB_OUTPUT"
+          [ "${WANT_SARIF}" = "true" ] && echo "::warning::no SARIF produced"
+        fi
+        if [ -s "${json}" ]; then
+          verdict="$(jq -r '(.verdict.label // "unknown") | ascii_downcase' "${json}" 2>/dev/null || echo unknown)"
+          fcount="$(jq -r '(.finding_set_size // (.findings | length) // 0)' "${json}" 2>/dev/null || echo 0)"
+        else
+          verdict="unknown"; fcount="0"
+        fi
+        echo "verdict=${verdict}" >> "$GITHUB_OUTPUT"
+        echo "findings_count=${fcount}" >> "$GITHUB_OUTPUT"
+        echo "SIS: verdict=${verdict} findings=${fcount} exit=${status}"
+
+    - name: Upload SARIF to code scanning
+      if: ${{ inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_path != '' }}
+      continue-on-error: true   # graceful degradation if security-events: write is absent (§2.5)
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_path }}
+        category: ${{ inputs.sarif-category }}
+        token: ${{ inputs.github-token }}
+
+    - name: Upload JSON report artifact
+      if: ${{ inputs.upload-json == 'true' && steps.scan.outputs.json_path != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: sis-report
+        path: ${{ steps.scan.outputs.json_path }}
+        if-no-files-found: warn
+
+    - name: Summary and exit taxonomy
+      shell: bash
+      env:
+        VERDICT: ${{ steps.scan.outputs.verdict }}
+        FINDINGS: ${{ steps.scan.outputs.findings_count }}
+        STATUS: ${{ steps.scan.outputs.exit_code }}
+        SHA: ${{ steps.install.outputs.asset_sha256 }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        {
+          echo "### SIS scan"
+          echo ""
+          echo "| field | value |"
+          echo "|---|---|"
+          echo "| verdict | \`${VERDICT}\` |"
+          echo "| findings | ${FINDINGS} |"
+          echo "| exit code | ${STATUS} |"
+          echo "| sis version | \`${VERSION}\` |"
+          echo "| asset sha256 | \`${SHA}\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        # Uploads already ran above; now surface the taxonomy. 0/1 are normal outcomes (clean / gated);
+        # 2/3/4 are real failures.
+        case "${STATUS}" in
+          0) echo "SIS: clean." ;;
+          1) echo "::notice::SIS gate tripped (fail-on) — verdict=${VERDICT}."; exit 1 ;;
+          2) echo "::error::SIS usage error (exit 2)."; exit 2 ;;
+          3) echo "::error::SIS scanner failure (exit 3)."; exit 3 ;;
+          *) echo "::error::SIS unexpected exit ${STATUS}."; exit "${STATUS}" ;;
+        esac
