@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # A cross-job download proves the action actually uploaded the authoritative JSON report.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: sis-report
           path: report
