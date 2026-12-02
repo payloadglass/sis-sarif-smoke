@@ -32,6 +32,8 @@ jobs:
           - { key: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Record the job start
+        run: echo "JOB_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
       - name: Gate trips (fail-on suspicious on a Suspicious file)
         id: trip
@@ -106,34 +108,38 @@ jobs:
           jq -e '.verdict.label' "$f" >/dev/null
           echo "JSON artifact OK: verdict=$(jq -r '.verdict.label' "$f")"
 
-      - name: SARIF upload was processed by GitHub without errors
+      - name: SARIF uploads were processed by GitHub without errors
         env:
           GH_TOKEN: ${{ github.token }}
-          CATEGORY: sis-action-${{ matrix.key }}-gate-${{ github.run_id }}
         run: |
           set -euo pipefail
-          SID=""
+          # The action's `sarif-category` is not reflected in the analysis category (GitHub reports `sis`), so
+          # the analyses of THIS job are found by commit, ref and creation time instead.
+          IDS=""
           for i in $(seq 1 30); do
-            SID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/analyses?per_page=100" \
-              | jq -r --arg c "$CATEGORY" --arg sha "$GITHUB_SHA" \
-                '[.[] | select(.category == $c and .commit_sha == $sha)][0].sarif_id // empty')
-            [ -n "$SID" ] && break
-            echo "attempt $i: analysis for category $CATEGORY not visible yet"; sleep 10
+            IDS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/analyses?per_page=100&ref=${GITHUB_REF}" \
+              | jq -r --arg sha "$GITHUB_SHA" --arg t "$JOB_START" \
+                '[.[] | select(.commit_sha == $sha and .created_at >= $t) | .sarif_id] | unique | .[]')
+            [ -n "$IDS" ] && break
+            echo "attempt $i: no analysis since $JOB_START yet"; sleep 10
           done
-          [ -n "$SID" ] || { echo "::error::no analysis for $CATEGORY"; exit 1; }
-          for i in $(seq 1 30); do
-            RESP=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/sarifs/$SID")
-            STATUS=$(printf '%s' "$RESP" | jq -r '.processing_status')
-            echo "attempt $i: sarif $SID processing_status=$STATUS"
-            case "$STATUS" in
-              complete)
-                printf '%s' "$RESP" | jq -e '(.errors // []) | length == 0' >/dev/null \
-                  || { echo "::error::SARIF errors:"; printf '%s' "$RESP" | jq '.errors'; exit 1; }
-                echo "SARIF processed with no errors."; exit 0 ;;
-              failed) echo "::error::SARIF processing failed"; printf '%s' "$RESP" | jq .; exit 1 ;;
-              *) sleep 10 ;;
-            esac
+          [ -n "$IDS" ] || { echo "::error::no analysis for this job"; exit 1; }
+          for SID in $IDS; do
+            for i in $(seq 1 30); do
+              RESP=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/sarifs/$SID")
+              STATUS=$(printf '%s' "$RESP" | jq -r '.processing_status')
+              echo "sarif $SID attempt $i: processing_status=$STATUS"
+              case "$STATUS" in
+                complete)
+                  printf '%s' "$RESP" | jq -e '(.errors // []) | length == 0' >/dev/null \
+                    || { echo "::error::SARIF $SID errors:"; printf '%s' "$RESP" | jq '.errors'; exit 1; }
+                  break ;;
+                failed) echo "::error::SARIF $SID processing failed"; printf '%s' "$RESP" | jq .; exit 1 ;;
+                *) sleep 10 ;;
+              esac
+              [ "$i" = 30 ] && { echo "::error::timed out on $SID"; exit 1; }
+            done
           done
-          echo "::error::timed out"; exit 1
+          echo "all SARIF uploads processed with no errors"
