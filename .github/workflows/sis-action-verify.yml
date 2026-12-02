@@ -1,0 +1,139 @@
+name: sis-action-verify
+
+# Verifies the PUBLIC path (the moving `v1` tag; `uses:` takes a literal ref, so a pre-release check edits this ref on a branch): `uses: payloadglass/sis-action@<ref>` (not a vendored copy), on Linux x86_64 and arm64.
+# Release-scoped on purpose: manual, or fired by a sis release (repository_dispatch type `sis-release`, client_payload.sis_version).
+on:
+  workflow_dispatch:
+    inputs:
+      sis_version:
+        description: "sis release tag on payloadglass/sis-release"
+        required: true
+        default: "v0.72.1"
+  repository_dispatch:
+    types: [sis-release]
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+env:
+  SIS_VERSION: ${{ inputs.sis_version || github.event.client_payload.sis_version || 'v0.72.1' }}
+
+jobs:
+  verify:
+    name: ${{ matrix.key }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: x64,   runner: ubuntu-latest }
+          - { key: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Gate trips (fail-on suspicious on a Suspicious file)
+        id: trip
+        continue-on-error: true
+        uses: payloadglass/sis-action@v1.0.0-rc.1
+        with:
+          path: fixtures/openaction.pdf
+          version: ${{ env.SIS_VERSION }}
+          fail-on: suspicious
+          sarif-category: sis-action-${{ matrix.key }}-gate-${{ github.run_id }}
+          artifact-name: sis-report-${{ matrix.key }}-gate
+
+      - name: Gate passes (fail-on malicious on a Suspicious file)
+        id: pass
+        continue-on-error: true
+        uses: payloadglass/sis-action@v1.0.0-rc.1
+        with:
+          path: fixtures/openaction.pdf
+          version: ${{ env.SIS_VERSION }}
+          fail-on: malicious
+          sarif-category: sis-action-${{ matrix.key }}-pass-${{ github.run_id }}
+          artifact-name: sis-report-${{ matrix.key }}-pass
+
+      - name: Tampered checksum under enforce
+        id: tamper
+        continue-on-error: true
+        uses: payloadglass/sis-action@v1.0.0-rc.1
+        with:
+          path: fixtures/openaction.pdf
+          version: v0.0.0-tamper
+          mirror-repo: payloadglass/sis-sarif-smoke
+          checksum-policy: enforce
+          upload-sarif: "false"
+          upload-json: "false"
+
+      - name: Assert exit codes and outputs
+        env:
+          TRIP_OUTCOME: ${{ steps.trip.outcome }}
+          TRIP_EXIT: ${{ steps.trip.outputs.exit-code }}
+          TRIP_VERDICT: ${{ steps.trip.outputs.verdict }}
+          TRIP_SHA: ${{ steps.trip.outputs.asset-sha256 }}
+          PASS_OUTCOME: ${{ steps.pass.outcome }}
+          PASS_EXIT: ${{ steps.pass.outputs.exit-code }}
+          TAMPER_OUTCOME: ${{ steps.tamper.outcome }}
+          TAMPER_EXIT: ${{ steps.tamper.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          echo "arch=$(uname -m)"
+          echo "trip:   outcome=$TRIP_OUTCOME exit=$TRIP_EXIT verdict=$TRIP_VERDICT"
+          echo "pass:   outcome=$PASS_OUTCOME exit=$PASS_EXIT"
+          echo "tamper: outcome=$TAMPER_OUTCOME exit=$TAMPER_EXIT"
+          [ -n "$TRIP_SHA" ]                    || { echo "::error::no asset-sha256"; exit 1; }
+          [ "$TRIP_EXIT" = "1" ]                || { echo "::error::gate should trip with exit 1, got '$TRIP_EXIT'"; exit 1; }
+          [ "$TRIP_OUTCOME" = "failure" ]       || { echo "::error::tripped gate should fail the step"; exit 1; }
+          [ "$TRIP_VERDICT" = "suspicious" ]    || { echo "::error::verdict should be suspicious, got '$TRIP_VERDICT'"; exit 1; }
+          [ "$PASS_EXIT" = "0" ]                || { echo "::error::gate should pass with exit 0, got '$PASS_EXIT'"; exit 1; }
+          [ "$PASS_OUTCOME" = "success" ]       || { echo "::error::passing gate should succeed"; exit 1; }
+          [ "$TAMPER_OUTCOME" = "failure" ]     || { echo "::error::tampered checksum must fail the step"; exit 1; }
+          [ "$TAMPER_EXIT" = "4" ]              || { echo "::error::tampered checksum must exit 4, got '$TAMPER_EXIT'"; exit 1; }
+          echo "exit-code contract OK"
+
+      - name: JSON artifact exists and carries a verdict
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sis-report-${{ matrix.key }}-gate
+          path: report
+      - name: Validate the JSON artifact
+        run: |
+          set -euo pipefail
+          f="$(find report -name '*.json' | head -n1)"
+          [ -n "$f" ] || { echo "::error::artifact has no JSON"; exit 1; }
+          jq -e '.verdict.label' "$f" >/dev/null
+          echo "JSON artifact OK: verdict=$(jq -r '.verdict.label' "$f")"
+
+      - name: SARIF upload was processed by GitHub without errors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CATEGORY: sis-action-${{ matrix.key }}-gate-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SID=""
+          for i in $(seq 1 30); do
+            SID=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/analyses?per_page=100" \
+              | jq -r --arg c "$CATEGORY" --arg sha "$GITHUB_SHA" \
+                '[.[] | select(.category == $c and .commit_sha == $sha)][0].sarif_id // empty')
+            [ -n "$SID" ] && break
+            echo "attempt $i: analysis for category $CATEGORY not visible yet"; sleep 10
+          done
+          [ -n "$SID" ] || { echo "::error::no analysis for $CATEGORY"; exit 1; }
+          for i in $(seq 1 30); do
+            RESP=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/sarifs/$SID")
+            STATUS=$(printf '%s' "$RESP" | jq -r '.processing_status')
+            echo "attempt $i: sarif $SID processing_status=$STATUS"
+            case "$STATUS" in
+              complete)
+                printf '%s' "$RESP" | jq -e '(.errors // []) | length == 0' >/dev/null \
+                  || { echo "::error::SARIF errors:"; printf '%s' "$RESP" | jq '.errors'; exit 1; }
+                echo "SARIF processed with no errors."; exit 0 ;;
+              failed) echo "::error::SARIF processing failed"; printf '%s' "$RESP" | jq .; exit 1 ;;
+              *) sleep 10 ;;
+            esac
+          done
+          echo "::error::timed out"; exit 1
