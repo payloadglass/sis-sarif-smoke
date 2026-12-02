@@ -57,6 +57,15 @@ jobs:
           sarif-category: sis-action-${{ matrix.key }}-pass-${{ github.run_id }}
           artifact-name: sis-report-${{ matrix.key }}-pass
 
+      - name: Directory (batch) scan with its own category
+        id: dir
+        uses: payloadglass/sis-action@v1
+        with:
+          path: fixtures
+          version: ${{ env.SIS_VERSION }}
+          sarif-category: sis-action-${{ matrix.key }}-dir-${{ github.run_id }}
+          artifact-name: sis-report-${{ matrix.key }}-dir
+
       - name: Tampered checksum under enforce
         id: tamper
         continue-on-error: true
@@ -108,24 +117,30 @@ jobs:
           jq -e '.verdict.label' "$f" >/dev/null
           echo "JSON artifact OK: verdict=$(jq -r '.verdict.label' "$f")"
 
-      - name: SARIF uploads were processed by GitHub without errors
+      - name: Two calls with different categories give separate code-scanning analyses
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The action's `sarif-category` is not reflected in the analysis category (GitHub reports `sis`), so
-          # the analyses of THIS job are found by commit, ref and creation time instead.
-          IDS=""
+          GATE="sis-action-${{ matrix.key }}-gate-${{ github.run_id }}"
+          PASS="sis-action-${{ matrix.key }}-pass-${{ github.run_id }}"
+          DIR="sis-action-${{ matrix.key }}-dir-${{ github.run_id }}"
+          ROWS=""
           for i in $(seq 1 30); do
-            IDS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            ROWS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/analyses?per_page=100&ref=${GITHUB_REF}" \
-              | jq -r --arg sha "$GITHUB_SHA" --arg t "$JOB_START" \
-                '[.[] | select(.commit_sha == $sha and .created_at >= $t) | .sarif_id] | unique | .[]')
-            [ -n "$IDS" ] && break
-            echo "attempt $i: no analysis since $JOB_START yet"; sleep 10
+              | jq -c --arg sha "$GITHUB_SHA" --arg t "$JOB_START" \
+                '[.[] | select(.commit_sha == $sha and .created_at >= $t) | {category, sarif_id}]')
+            have=$(printf '%s' "$ROWS" | jq -r --arg g "$GATE" --arg p "$PASS" --arg d "$DIR" \
+              '[.[].category] as $c | [($c|index($g)), ($c|index($p)), ($c | map(select(startswith($d) or . == $d)) | length)] | if (.[0]!=null and .[1]!=null and .[2]>0) then "yes" else "no" end')
+            [ "$have" = yes ] && break
+            echo "attempt $i: waiting for the three categories; seen: $(printf '%s' "$ROWS" | jq -c '[.[].category]')"; sleep 10
           done
-          [ -n "$IDS" ] || { echo "::error::no analysis for this job"; exit 1; }
-          for SID in $IDS; do
+          [ "$have" = yes ] || { echo "::error::expected analyses $GATE, $PASS and $DIR*; got $ROWS"; exit 1; }
+          echo "categories seen: $(printf '%s' "$ROWS" | jq -c '[.[].category] | unique')"
+          printf '%s' "$ROWS" | jq -e --arg g "$GATE" --arg p "$PASS" '([.[]|select(.category==$g)|.sarif_id][0]) != ([.[]|select(.category==$p)|.sarif_id][0])' >/dev/null \
+            || { echo "::error::gate and pass share one analysis"; exit 1; }
+          for SID in $(printf '%s' "$ROWS" | jq -r '[.[].sarif_id] | unique | .[]'); do
             for i in $(seq 1 30); do
               RESP=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/code-scanning/sarifs/$SID")
@@ -142,4 +157,4 @@ jobs:
               [ "$i" = 30 ] && { echo "::error::timed out on $SID"; exit 1; }
             done
           done
-          echo "all SARIF uploads processed with no errors"
+          echo "separate analyses per category, all processed with no errors"
