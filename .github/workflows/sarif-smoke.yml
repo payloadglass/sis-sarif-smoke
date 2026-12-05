@@ -37,7 +37,7 @@ jobs:
           - { name: js-obfuscated,  path: fixtures/script.js,          deep: "true"  }
           - { name: eicar-text,     path: fixtures/eicar.txt,          deep: "false" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install sis from the public mirror
         env:
